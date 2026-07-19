@@ -1,0 +1,70 @@
+# ── Replit ──────────────────────────────────────────────────────────────────
+.replit
+replit.nix
+.cache/
+zipFile.zip
+
+# ── macOS ───────────────────────────────────────────────────────────────────
+.DS_Store
+*.DS_Store
+
+# ── Node / npm ───────────────────────────────────────────────────────────────
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# ── Expo / React Native ──────────────────────────────────────────────────────
+.expo/
+dist/
+web-build/
+*.jsbundle
+
+# Generated native projects (Expo Prebuild – regenerated in CI via expo prebuild)
+android/
+ios/
+
+# Xcode
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+xcuserdata/
+*.xccheckout
+*.moved-aside
+DerivedData/
+*.hmap
+*.ipa
+*.xcuserstate
+project.xcworkspace/
+/ios/Pods/
+
+# Android / IntelliJ
+.idea/
+.gradle/
+local.properties
+*.iml
+*.hprof
+build/
+
+# Keystores (NEVER commit real keystores)
+*.keystore
+!debug.keystore
+
+# ── Next.js ──────────────────────────────────────────────────────────────────
+.next/
+out/
+
+# ── Build outputs ────────────────────────────────────────────────────────────
+*.apk
+*.aab
+*.ipa
+
+# ── Environment secrets ──────────────────────────────────────────────────────
+.env
+.env.local
+.env.*.local
+.env.production

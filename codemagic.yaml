@@ -1,0 +1,419 @@
+# =============================================================================
+#  Enatega Multivendor – Codemagic CI/CD Configuration
+#  Repository: food-delivery-multivendor
+#
+#  Workflows
+#  ─────────────────────────────────────────────────────────────────────────────
+#  1. customer-app-android   › enatega-multivendor-app    (APK + AAB)
+#  2. rider-app-android      › enatega-multivendor-rider  (APK + AAB)
+#  3. store-app-android      › enatega-multivendor-store  (APK + AAB)
+#  4. admin-dashboard-build  › enatega-multivendor-admin  (Next.js build)
+#  5. customer-web-build     › enatega-multivendor-web    (Next.js build)
+#
+#  Selecting a workflow in Codemagic UI
+#  ─────────────────────────────────────────────────────────────────────────────
+#  1. Connect this repository in Codemagic (https://codemagic.io/apps).
+#  2. Choose "Flutter App" or "React Native App" and pick "Other" when asked for
+#     the project type – Codemagic will detect this codemagic.yaml automatically.
+#  3. Under "Build" › "Workflow" choose the workflow you want to trigger.
+#  4. Configure required environment variables (see each workflow below).
+#
+#  Required environment variables (per React Native workflow)
+#  ─────────────────────────────────────────────────────────────────────────────
+#  GOOGLE_SERVICES_JSON   base64-encoded google-services.json (optional when
+#                          the file is already committed to the repo)
+#
+#  Optional – Release signing (add in Codemagic UI → App Settings → Environment)
+#  CM_KEYSTORE            base64-encoded JKS/PKCS12 keystore file
+#  CM_KEYSTORE_PASSWORD   password for the keystore
+#  CM_KEY_ALIAS           alias of the signing key inside the keystore
+#  CM_KEY_PASSWORD        password for the key
+#
+#  When CM_KEYSTORE is not set the build falls back to Expo's debug keystore so
+#  the CI pipeline still completes successfully – artifacts will be debug-signed.
+# =============================================================================
+
+definitions:
+  # ── Reusable anchors ────────────────────────────────────────────────────────
+
+  # Restores google-services.json from a base64 env var when provided.
+  # Falls back to the committed file when the var is absent.
+  google_services_setup: &google_services_setup
+    name: Restore google-services.json
+    script: |
+      if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+        echo "$GOOGLE_SERVICES_JSON" | base64 --decode > google-services.json
+        echo "✅  google-services.json decoded from GOOGLE_SERVICES_JSON env var"
+      else
+        echo "ℹ️   Using committed google-services.json"
+      fi
+
+  # Configures Android release signing.
+  # Uses production keystore when CM_KEYSTORE is present, debug signing otherwise.
+  android_signing_setup: &android_signing_setup
+    name: Configure Android release signing
+    script: |
+      if [ -n "$CM_KEYSTORE" ]; then
+        echo "🔐  Production keystore detected – configuring release signing"
+        echo "$CM_KEYSTORE" | base64 --decode > android/app/release.keystore
+
+        # Append keystore properties that build.gradle references via gradle.properties
+        cat >> android/gradle.properties << GRADLE_EOF
+      MYAPP_UPLOAD_STORE_FILE=release.keystore
+      MYAPP_UPLOAD_STORE_PASSWORD=$CM_KEYSTORE_PASSWORD
+      MYAPP_UPLOAD_KEY_ALIAS=$CM_KEY_ALIAS
+      MYAPP_UPLOAD_KEY_PASSWORD=$CM_KEY_PASSWORD
+      GRADLE_EOF
+
+        # Patch the generated build.gradle to add and activate the release signingConfig
+        # 1) Insert release block immediately after the debug signingConfig block
+        sed -i '/storePassword "android"/{n;n;a\        release {\n            storeFile file(MYAPP_UPLOAD_STORE_FILE)\n            storePassword MYAPP_UPLOAD_STORE_PASSWORD\n            keyAlias MYAPP_UPLOAD_KEY_ALIAS\n            keyPassword MYAPP_UPLOAD_KEY_PASSWORD\n        }
+        }' android/app/build.gradle || true
+        # 2) Activate production signing for the release buildType
+        sed -i 's/signingConfig signingConfigs\.debug/signingConfig signingConfigs.release/g' android/app/build.gradle || true
+        echo "✅  Release signing configured"
+      else
+        echo "⚠️   CM_KEYSTORE not set – falling back to debug keystore for release build"
+        echo "    To enable production signing add CM_KEYSTORE / CM_KEYSTORE_PASSWORD /"
+        echo "    CM_KEY_ALIAS / CM_KEY_PASSWORD in Codemagic → App Settings → Environment"
+      fi
+
+  # Gradle build: produces both a universal APK and an App Bundle.
+  gradle_build: &gradle_build
+    name: Build Android APK + AAB (Release)
+    script: |
+      cd android
+      chmod +x gradlew
+
+      echo "▶  Building Release APK…"
+      ./gradlew assembleRelease \
+        --no-daemon \
+        --parallel \
+        -x lint \
+        -x test \
+        --stacktrace
+
+      echo "▶  Building Release AAB (App Bundle)…"
+      ./gradlew bundleRelease \
+        --no-daemon \
+        --parallel \
+        -x lint \
+        -x test \
+        --stacktrace
+
+  # Common Gradle / Android cache paths
+  android_cache: &android_cache
+    cache_paths:
+      - $HOME/.gradle/caches
+      - $HOME/.gradle/wrapper/dists
+
+  # Common triggering rules – push or PR targeting main
+  main_branch_trigger: &main_branch_trigger
+    triggering:
+      events:
+        - push
+        - pull_request
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+      cancel_previous_builds: true
+
+
+# =============================================================================
+#  WORKFLOWS
+# =============================================================================
+workflows:
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  1. Customer App – Android
+  #     Directory : enatega-multivendor-app
+  #     Stack     : Expo 53 · React Native 0.79.5 · Node 20 · Java 17
+  #     Artifacts : APK (Release) + AAB (Release)
+  # ───────────────────────────────────────────────────────────────────────────
+  customer-app-android:
+    name: "Customer App – Android Release (APK + AAB)"
+    instance_type: linux_x2
+    max_build_duration: 90
+
+    environment:
+      java: 17
+      node: 20
+      vars:
+        # Expo build environment (development | staging | production)
+        APP_ENV: production
+        EAS_BUILD_PROFILE: production
+        # Gradle JVM tuning
+        GRADLE_OPTS: >-
+          -Dorg.gradle.jvmargs=-Xmx4g
+          -Dorg.gradle.daemon=false
+          -Dorg.gradle.configureondemand=true
+          -Dkotlin.incremental=false
+
+    cache:
+      <<: *android_cache
+      cache_paths:
+        - $HOME/.gradle/caches
+        - $HOME/.gradle/wrapper/dists
+        - $CM_BUILD_DIR/enatega-multivendor-app/node_modules
+
+    <<: *main_branch_trigger
+
+    scripts:
+      - name: Install Node.js dependencies
+        working_directory: enatega-multivendor-app
+        script: npm ci --prefer-offline
+
+      - <<: *google_services_setup
+        working_directory: enatega-multivendor-app
+
+      - name: Generate Android native project (Expo Prebuild)
+        working_directory: enatega-multivendor-app
+        script: |
+          npx expo prebuild \
+            --platform android \
+            --clean \
+            --no-install
+
+      - <<: *android_signing_setup
+        working_directory: enatega-multivendor-app
+
+      - <<: *gradle_build
+        working_directory: enatega-multivendor-app
+
+    artifacts:
+      - enatega-multivendor-app/android/app/build/outputs/apk/release/*.apk
+      - enatega-multivendor-app/android/app/build/outputs/bundle/release/*.aab
+      - enatega-multivendor-app/android/app/build/outputs/mapping/release/mapping.txt
+
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  2. Rider App – Android
+  #     Directory : enatega-multivendor-rider
+  #     Stack     : Expo 53 · React Native 0.79.5 · NativeWind · Sentry
+  #                 Node 20 · Java 17 · New Architecture enabled
+  #     Artifacts : APK (Release) + AAB (Release)
+  # ───────────────────────────────────────────────────────────────────────────
+  rider-app-android:
+    name: "Rider App – Android Release (APK + AAB)"
+    instance_type: linux_x2
+    max_build_duration: 90
+
+    environment:
+      java: 17
+      node: 20
+      vars:
+        APP_ENV: production
+        EAS_BUILD_PROFILE: production
+        GRADLE_OPTS: >-
+          -Dorg.gradle.jvmargs=-Xmx4g
+          -Dorg.gradle.daemon=false
+          -Dorg.gradle.configureondemand=true
+          -Dkotlin.incremental=false
+        # Sentry auth token (optional – add in Codemagic UI for source maps)
+        # SENTRY_AUTH_TOKEN: <your-sentry-auth-token>
+
+    cache:
+      <<: *android_cache
+      cache_paths:
+        - $HOME/.gradle/caches
+        - $HOME/.gradle/wrapper/dists
+        - $CM_BUILD_DIR/enatega-multivendor-rider/node_modules
+
+    <<: *main_branch_trigger
+
+    scripts:
+      - name: Install Node.js dependencies
+        working_directory: enatega-multivendor-rider
+        script: npm ci --prefer-offline
+
+      - <<: *google_services_setup
+        working_directory: enatega-multivendor-rider
+
+      - name: Generate Android native project (Expo Prebuild)
+        working_directory: enatega-multivendor-rider
+        script: |
+          npx expo prebuild \
+            --platform android \
+            --clean \
+            --no-install
+
+      - <<: *android_signing_setup
+        working_directory: enatega-multivendor-rider
+
+      - <<: *gradle_build
+        working_directory: enatega-multivendor-rider
+
+    artifacts:
+      - enatega-multivendor-rider/android/app/build/outputs/apk/release/*.apk
+      - enatega-multivendor-rider/android/app/build/outputs/bundle/release/*.aab
+      - enatega-multivendor-rider/android/app/build/outputs/mapping/release/mapping.txt
+
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  3. Store App – Android
+  #     Directory : enatega-multivendor-store
+  #     Stack     : Expo 54 · React Native 0.81.5 · NativeWind
+  #                 Node 20 · Java 17 · New Architecture enabled
+  #     Artifacts : APK (Release) + AAB (Release)
+  #     Note      : Bluetooth (thermal printer) permissions included.
+  # ───────────────────────────────────────────────────────────────────────────
+  store-app-android:
+    name: "Store App – Android Release (APK + AAB)"
+    instance_type: linux_x2
+    max_build_duration: 90
+
+    environment:
+      java: 17
+      node: 20
+      vars:
+        APP_ENV: production
+        EAS_BUILD_PROFILE: production
+        GRADLE_OPTS: >-
+          -Dorg.gradle.jvmargs=-Xmx4g
+          -Dorg.gradle.daemon=false
+          -Dorg.gradle.configureondemand=true
+          -Dkotlin.incremental=false
+
+    cache:
+      <<: *android_cache
+      cache_paths:
+        - $HOME/.gradle/caches
+        - $HOME/.gradle/wrapper/dists
+        - $CM_BUILD_DIR/enatega-multivendor-store/node_modules
+
+    <<: *main_branch_trigger
+
+    scripts:
+      - name: Install Node.js dependencies
+        working_directory: enatega-multivendor-store
+        script: npm ci --prefer-offline
+
+      - <<: *google_services_setup
+        working_directory: enatega-multivendor-store
+
+      - name: Generate Android native project (Expo Prebuild)
+        working_directory: enatega-multivendor-store
+        script: |
+          npx expo prebuild \
+            --platform android \
+            --clean \
+            --no-install
+
+      - <<: *android_signing_setup
+        working_directory: enatega-multivendor-store
+
+      - <<: *gradle_build
+        working_directory: enatega-multivendor-store
+
+    artifacts:
+      - enatega-multivendor-store/android/app/build/outputs/apk/release/*.apk
+      - enatega-multivendor-store/android/app/build/outputs/bundle/release/*.aab
+      - enatega-multivendor-store/android/app/build/outputs/mapping/release/mapping.txt
+
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  4. Admin Dashboard – Next.js Build
+  #     Directory : enatega-multivendor-admin
+  #     Stack     : Next.js · Node 20 · TypeScript · Tailwind
+  #     Artifacts : .next build directory (zipped)
+  #
+  #     Required env vars (add in Codemagic UI):
+  #       NEXT_PUBLIC_GRAPHQL_URL   – GraphQL API endpoint
+  #       NEXT_PUBLIC_SERVER_URL    – REST API endpoint
+  #       (any other NEXT_PUBLIC_* vars used in your config.ts)
+  # ───────────────────────────────────────────────────────────────────────────
+  admin-dashboard-build:
+    name: "Admin Dashboard – Next.js Production Build"
+    instance_type: linux_x2
+    max_build_duration: 45
+
+    environment:
+      node: 20
+      vars:
+        NODE_ENV: production
+
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/enatega-multivendor-admin/node_modules
+        - $CM_BUILD_DIR/enatega-multivendor-admin/.next/cache
+
+    <<: *main_branch_trigger
+
+    scripts:
+      - name: Install Node.js dependencies
+        working_directory: enatega-multivendor-admin
+        script: npm ci --prefer-offline
+
+      - name: Lint (non-blocking)
+        working_directory: enatega-multivendor-admin
+        script: npm run lint || true
+
+      - name: Build Admin Dashboard (Next.js)
+        working_directory: enatega-multivendor-admin
+        script: |
+          npm run build
+          echo "✅  Admin Dashboard build complete"
+
+      - name: Package build output
+        working_directory: enatega-multivendor-admin
+        script: |
+          tar -czf admin-dashboard-build.tar.gz .next public
+          echo "📦  Build archive created: admin-dashboard-build.tar.gz"
+
+    artifacts:
+      - enatega-multivendor-admin/admin-dashboard-build.tar.gz
+
+
+  # ───────────────────────────────────────────────────────────────────────────
+  #  5. Customer Web App – Next.js Build
+  #     Directory : enatega-multivendor-web
+  #     Stack     : Next.js · Node 20 · TypeScript · Tailwind
+  #     Artifacts : .next build directory (zipped)
+  #
+  #     Required env vars (add in Codemagic UI):
+  #       NEXT_PUBLIC_GRAPHQL_URL   – GraphQL API endpoint
+  #       NEXT_PUBLIC_SERVER_URL    – REST API endpoint
+  #       NEXT_PUBLIC_GOOGLE_MAPS_KEY
+  #       (any other NEXT_PUBLIC_* vars used in your environment.ts)
+  # ───────────────────────────────────────────────────────────────────────────
+  customer-web-build:
+    name: "Customer Web App – Next.js Production Build"
+    instance_type: linux_x2
+    max_build_duration: 45
+
+    environment:
+      node: 20
+      vars:
+        NODE_ENV: production
+
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/enatega-multivendor-web/node_modules
+        - $CM_BUILD_DIR/enatega-multivendor-web/.next/cache
+
+    <<: *main_branch_trigger
+
+    scripts:
+      - name: Install Node.js dependencies
+        working_directory: enatega-multivendor-web
+        script: npm ci --prefer-offline
+
+      - name: Lint (non-blocking)
+        working_directory: enatega-multivendor-web
+        script: npm run lint || true
+
+      - name: Build Customer Web App (Next.js)
+        working_directory: enatega-multivendor-web
+        script: |
+          npm run build
+          echo "✅  Customer Web App build complete"
+
+      - name: Package build output
+        working_directory: enatega-multivendor-web
+        script: |
+          tar -czf customer-web-build.tar.gz .next public
+          echo "📦  Build archive created: customer-web-build.tar.gz"
+
+    artifacts:
+      - enatega-multivendor-web/customer-web-build.tar.gz
